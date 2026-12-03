@@ -421,6 +421,7 @@ export function OverlayCapture() {
   const nextIdRef = useRef(1);
   const latestCaptureIdRef = useRef<number>(0);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const [layoutImage, setLayoutImage] = useState<HTMLImageElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mosaicSampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1195,6 +1196,7 @@ export function OverlayCapture() {
     const releaseImage = () => {
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       objectUrl = undefined;
+      setLayoutImage(null);
       mosaicSampleCanvasRef.current = null;
     };
     const applyCapture = async (data: OverlayPayload) => {
@@ -1311,7 +1313,8 @@ export function OverlayCapture() {
 
     // A hidden WebView can pause animation frames. Wait for decode instead.
     img.decode().then(() => {
-      if (latestCaptureIdRef.current === captureId) {
+      if (latestCaptureIdRef.current === captureId && imgRef.current === img) {
+        setLayoutImage(img);
         return invoke("overlay_image_ready", { captureId });
       }
     }).catch(console.error);
@@ -1934,7 +1937,7 @@ export function OverlayCapture() {
   const hudAboveSelection = Boolean(anchorRect && hudTop < anchorRect.y);
 
   const regionThemes = useMemo(() => {
-    const imgEl = imgRef.current;
+    const imgEl = layoutImage;
     const map = new Map<number, { bgColor: string; textColor: string }>();
     if (!inPlacePreview || !analysisMatchesRegions || analysis.status !== "translate" || analysis.loading || analysis.error || !imgEl?.naturalWidth) return map;
     const sampleCtx = createThemeSampleContext();
@@ -1956,10 +1959,10 @@ export function OverlayCapture() {
       );
     }
     return map;
-  }, [analysis, analysisMatchesRegions, inPlacePreview, regions]);
+  }, [analysis, analysisMatchesRegions, inPlacePreview, layoutImage, regions]);
 
   const regionBlockLayouts = useMemo(() => {
-    const imgEl = imgRef.current;
+    const imgEl = layoutImage;
     const map = new Map<number, ComputedBlockLayout[]>();
     if (
       !inPlacePreview ||
@@ -1999,7 +2002,7 @@ export function OverlayCapture() {
       }
     });
     return map;
-  }, [analysis, analysisMatchesRegions, inPlacePreview, regions]);
+  }, [analysis, analysisMatchesRegions, inPlacePreview, layoutImage, regions]);
 
   const showLoupe =
     Boolean(payload?.dataUrl) &&
@@ -2462,7 +2465,7 @@ export function OverlayCapture() {
             <span className="reticle-bracket br" aria-hidden="true" />
             {isActive && r.w >= 180 && (
               <div
-                className={`overlay-tab-badge${inPlacePreview ? " tab-on" : ""}`}
+                className={`overlay-tab-badge${translatedText ? " tab-on" : ""}`}
                 style={
                   hudAboveSelection && r.y + r.h + 34 < window.innerHeight
                     ? { top: "auto", bottom: -28 }
@@ -2471,7 +2474,7 @@ export function OverlayCapture() {
                       : undefined
                 }
               >
-                {inPlacePreview ? "原位译文中" : "按住 Tab 原位译文"}
+                {inPlacePreview && isAnalyzingThis ? "正在翻译…" : translatedText ? "Tab 查看原文" : "Tab 查看译文"}
               </div>
             )}
             {handles.map((h) => (

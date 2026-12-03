@@ -147,8 +147,8 @@ export function ResultPopup() {
   }, [stopSpeech]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let unlistenStream: (() => void) | undefined;
+    let disposed = false;
+    let receivedUpdate = false;
 
     const applyViewState = (next: ResultViewState) => {
       const isCardVisible = next.status !== "idle" && next.status !== "pin";
@@ -197,23 +197,19 @@ export function ResultPopup() {
       }
     };
 
+    const updates = listen<ResultViewState>("result:update", (event) => {
+      if (disposed) return;
+      receivedUpdate = true;
+      applyViewState(event.payload);
+    });
+    const streams = listen<StreamPreviewEvent>("result:stream", (event) => {
+      if (!disposed) setStreamPreview(event.payload);
+    });
     invoke<ResultViewState>("get_latest_result_state")
       .then((initial) => {
-        applyViewState(initial);
+        if (!disposed && !receivedUpdate) applyViewState(initial);
       })
       .catch(console.error);
-
-    listen<ResultViewState>("result:update", (event) => {
-      applyViewState(event.payload);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    listen<StreamPreviewEvent>("result:stream", (event) => {
-      setStreamPreview(event.payload);
-    }).then((fn) => {
-      unlistenStream = fn;
-    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -226,8 +222,9 @@ export function ResultPopup() {
     return () => {
       stopSpeech();
       window.removeEventListener("keydown", onKeyDown);
-      if (unlisten) unlisten();
-      if (unlistenStream) unlistenStream();
+      disposed = true;
+      void updates.then((unlisten) => unlisten());
+      void streams.then((unlisten) => unlisten());
     };
   }, [handleClose, stopSpeech]);
 

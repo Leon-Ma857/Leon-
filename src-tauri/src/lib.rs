@@ -282,14 +282,14 @@ pub struct AppState {
 fn push_history_locked(
     guard: &mut AppState,
     mut res: TranslationResult,
-) -> (TranslationResult, Vec<TranslationResult>) {
+) -> TranslationResult {
     guard.next_history_id += 1;
     res.id = guard.next_history_id;
     guard.history.insert(0, res.clone());
     if guard.history.len() > MAX_HISTORY_ITEMS {
         guard.history.truncate(MAX_HISTORY_ITEMS);
     }
-    (res, guard.history.clone())
+    res
 }
 
 static HISTORY_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -1245,7 +1245,7 @@ fn spawn_image_job(
             .await
         };
 
-        let (view_state, history_snapshot) = {
+        let (view_state, history_changed) = {
             let state = app.state::<Mutex<AppState>>();
             let Ok(mut guard) = state.lock() else {
                 return;
@@ -1255,11 +1255,11 @@ fn spawn_image_job(
             }
             match outcome {
                 Ok(res) => {
-                    let (stored, snapshot) = push_history_locked(&mut guard, res);
+                    let stored = push_history_locked(&mut guard, res);
                     guard.last_result = Some(stored.clone());
                     let vs = ResultViewState::Done { result: stored, has_source_image: guard.last_crop.is_some() };
                     guard.latest_result_state = vs.clone();
-                    (vs, Some(snapshot))
+                    (vs, true)
                 }
                 Err(msg) => {
                     let vs = ResultViewState::Error {
@@ -1269,13 +1269,13 @@ fn spawn_image_job(
                         message: msg,
                     };
                     guard.latest_result_state = vs.clone();
-                    (vs, None)
+                    (vs, false)
                 }
             }
         };
 
         emit_result_update(&app, &view_state);
-        if history_snapshot.is_some() {
+        if history_changed {
             if let Err(err) = persist_history_and_notify(&app) { eprintln!("[Luma] {err}"); }
         }
     });
@@ -1318,7 +1318,7 @@ fn spawn_text_retranslate_job(
         )
         .await;
 
-        let (view_state, history_snapshot) = {
+        let (view_state, history_changed) = {
             let state = app.state::<Mutex<AppState>>();
             let Ok(mut guard) = state.lock() else {
                 return;
@@ -1328,11 +1328,11 @@ fn spawn_text_retranslate_job(
             }
             match outcome {
                 Ok(res) => {
-                    let (stored, snapshot) = push_history_locked(&mut guard, res);
+                    let stored = push_history_locked(&mut guard, res);
                     guard.last_result = Some(stored.clone());
                     let vs = ResultViewState::Done { result: stored, has_source_image: guard.last_crop.is_some() };
                     guard.latest_result_state = vs.clone();
-                    (vs, Some(snapshot))
+                    (vs, true)
                 }
                 Err(msg) => {
                     let vs = ResultViewState::Error {
@@ -1342,13 +1342,13 @@ fn spawn_text_retranslate_job(
                         message: msg,
                     };
                     guard.latest_result_state = vs.clone();
-                    (vs, None)
+                    (vs, false)
                 }
             }
         };
 
         emit_result_update(&app, &view_state);
-        if history_snapshot.is_some() {
+        if history_changed {
             if let Err(err) = persist_history_and_notify(&app) { eprintln!("[Luma] {err}"); }
         }
     });
@@ -3158,7 +3158,7 @@ async fn translate_text_direct(
     )
     .await?;
 
-    let (stored, _) = {
+    let stored = {
         let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
         push_history_locked(&mut guard, res)
     };
@@ -3674,7 +3674,7 @@ fn spawn_overlay_batch_job(
                 )
             });
             let outcome = ocr_images_batch(&client, &config, &pairs, batch_sink.as_ref()).await;
-            let (next_state, history_snapshot) = {
+            let (next_state, history_changed) = {
                 let state = app.state::<Mutex<AppState>>();
                 let Ok(mut guard) = state.lock() else {
                     return None;
@@ -3684,7 +3684,7 @@ fn spawn_overlay_batch_job(
                 }
                 match outcome {
                     Ok((items, elapsed_ms, used_model)) => {
-                        let mut snapshot = None;
+                        let mut history_changed = false;
                         if items.len() == 1 && !items[0].original_text.trim().is_empty() {
                             let res = TranslationResult {
                                 id: 0,
@@ -3706,8 +3706,8 @@ fn spawn_overlay_batch_job(
                                     .map(|d| d.as_millis() as u64)
                                     .unwrap_or(0),
                             };
-                            let (_, snap) = push_history_locked(&mut guard, res);
-                            snapshot = Some(snap);
+                            push_history_locked(&mut guard, res);
+                            history_changed = true;
                         }
                         let st = OverlayAnalysisState::Ocr {
                             job_id,
@@ -3719,7 +3719,7 @@ fn spawn_overlay_batch_job(
                             error: None,
                         };
                         guard.overlay_analysis_state = st.clone();
-                        (st, snapshot)
+                        (st, history_changed)
                     }
                     Err(msg) => {
                         let st = OverlayAnalysisState::Ocr {
@@ -3732,14 +3732,14 @@ fn spawn_overlay_batch_job(
                             error: Some(msg),
                         };
                         guard.overlay_analysis_state = st.clone();
-                        (st, None)
+                        (st, false)
                     }
                 }
             };
             if emit_events {
                 emit_overlay_analysis(&app, &next_state);
             }
-            if history_snapshot.is_some() {
+            if history_changed {
                 if let Err(err) = persist_history_and_notify(&app) { eprintln!("[Luma] {err}"); }
             }
             Some(next_state)
@@ -3763,7 +3763,7 @@ fn spawn_overlay_batch_job(
                 batch_sink.as_ref(),
             )
             .await;
-            let (next_state, history_snapshot) = {
+            let (next_state, history_changed) = {
                 let state = app.state::<Mutex<AppState>>();
                 let Ok(mut guard) = state.lock() else {
                     return None;
@@ -3773,7 +3773,7 @@ fn spawn_overlay_batch_job(
                 }
                 match outcome {
                     Ok((items, elapsed_ms, model_name)) => {
-                        let mut snapshot = None;
+                        let mut history_changed = false;
                         if items.len() == 1 {
                             let res = TranslationResult {
                                 id: 0,
@@ -3795,8 +3795,8 @@ fn spawn_overlay_batch_job(
                                     .map(|d| d.as_millis() as u64)
                                     .unwrap_or(0),
                             };
-                            let (_, snap) = push_history_locked(&mut guard, res);
-                            snapshot = Some(snap);
+                            push_history_locked(&mut guard, res);
+                            history_changed = true;
                         }
                         let st = OverlayAnalysisState::Translate {
                             job_id,
@@ -3810,7 +3810,7 @@ fn spawn_overlay_batch_job(
                             error: None,
                         };
                         guard.overlay_analysis_state = st.clone();
-                        (st, snapshot)
+                        (st, history_changed)
                     }
                     Err(msg) => {
                         let st = OverlayAnalysisState::Translate {
@@ -3825,15 +3825,18 @@ fn spawn_overlay_batch_job(
                             error: Some(msg),
                         };
                         guard.overlay_analysis_state = st.clone();
-                        (st, None)
+                        (st, false)
                     }
                 }
             };
             if emit_events {
                 emit_overlay_analysis(&app, &next_state);
             }
-            if history_snapshot.is_some() {
-                if let Err(err) = persist_history_and_notify(&app) { eprintln!("[Luma] {err}"); }
+            if history_changed {
+                // Tab awaits this job directly. Disk I/O must not delay the finished translation.
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(err) = persist_history_and_notify(&app) { eprintln!("[Luma] {err}"); }
+                });
             }
             Some(next_state)
         }

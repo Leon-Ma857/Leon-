@@ -241,47 +241,20 @@ fn parse_blocks_output(
         }
     })?;
 
-    if parsed.blocks.is_empty() {
-        return None;
-    }
-
     let n = layout_blocks.len();
-    let one_based = parsed.blocks.iter().all(|b| b.id >= 1 && b.id <= n)
-        && !parsed.blocks.iter().any(|b| b.id == 0);
-
-    let mut mapped: Vec<Option<(String, String)>> = vec![None; n];
-    let mut matched = 0usize;
-    for entry in parsed.blocks {
-        let idx = if one_based {
-            entry.id.saturating_sub(1)
-        } else {
-            entry.id
-        };
-        if idx < n && mapped[idx].is_none() {
-            let trans = entry.translated_text.trim().to_string();
-            let orig = entry.original_text.trim().to_string();
-            if !trans.is_empty() || !orig.is_empty() {
-                mapped[idx] = Some((orig, trans));
-                matched += 1;
-            }
-        }
-    }
-
-    // Require high alignment coverage so we never show mismatched boxes.
-    if matched == 0 || matched * 10 < n * 7 {
+    if parsed.blocks.len() != n {
         return None;
     }
-
+    let first_id = usize::from(!parsed.blocks.iter().any(|b| b.id == 0));
+    let mut entries = parsed.blocks;
+    entries.sort_by_key(|b| b.id);
     let mut out = Vec::with_capacity(n);
-    for (idx, lb) in layout_blocks.iter().enumerate() {
-        let (orig, trans) = match mapped[idx].take() {
-            Some((o, t)) => {
-                let final_orig = if o.is_empty() { lb.text.clone() } else { o };
-                let final_trans = if t.is_empty() { final_orig.clone() } else { t };
-                (final_orig, final_trans)
-            }
-            None => (lb.text.clone(), lb.text.clone()),
-        };
+    for (idx, (entry, lb)) in entries.into_iter().zip(layout_blocks).enumerate() {
+        let translated = entry.translated_text.trim();
+        if entry.id != idx + first_id || translated.is_empty() {
+            return None;
+        }
+        let original = entry.original_text.trim();
         out.push(TranslatedBlock {
             x: lb.x,
             y: lb.y,
@@ -289,8 +262,8 @@ fn parse_blocks_output(
             h: lb.h,
             line_height: lb.line_height,
             line_count: lb.line_count,
-            original_text: orig,
-            translated_text: trans,
+            original_text: if original.is_empty() { lb.text.clone() } else { original.to_string() },
+            translated_text: translated.to_string(),
         });
     }
 
@@ -301,15 +274,17 @@ fn map_lines_to_layout_blocks(
     translated_joined: &str,
     layout_blocks: &[OcrLayoutBlock],
 ) -> Option<Vec<TranslatedBlock>> {
-    if layout_blocks.is_empty() {
-        return None;
-    }
-    let lines: Vec<&str> = translated_joined
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() != layout_blocks.len() {
+    map_translations_to_layout_blocks(
+        translated_joined.lines().filter(|s| !s.trim().is_empty()), layout_blocks,
+    )
+}
+
+fn map_translations_to_layout_blocks<'a>(
+    translations: impl Iterator<Item = &'a str>,
+    layout_blocks: &[OcrLayoutBlock],
+) -> Option<Vec<TranslatedBlock>> {
+    let lines: Vec<_> = translations.map(str::trim).collect();
+    if lines.is_empty() || lines.len() != layout_blocks.len() || lines.contains(&"") {
         return None;
     }
     Some(
@@ -1148,14 +1123,49 @@ pub async fn deepl_translate_text(
     Ok((detected, translated))
 }
 
+enum RegionTranslation {
+    Blocks(Vec<TranslatedBlock>),
+    Text(String),
+}
+
+impl RegionTranslation {
+    // The provider can merge paragraphs. Keep the whole translation when box alignment fails.
+    fn from_blocks_or_text(blocks: Option<Vec<TranslatedBlock>>, text: String) -> Result<Self, String> {
+        if let Some(blocks) = blocks {
+            Ok(Self::Blocks(blocks))
+        } else if !text.trim().is_empty() {
+            Ok(Self::Text(text))
+        } else {
+            Err("未收到完整译文，请重试。".to_string())
+        }
+    }
+
+    fn into_parts(self, ocr_text: String) -> (String, String, Vec<TranslatedBlock>) {
+        match self {
+            Self::Blocks(blocks) => {
+                let original = blocks.iter()
+                    .map(|b| b.original_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let translated = blocks.iter()
+                    .map(|b| b.translated_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (original, translated, blocks)
+            }
+            Self::Text(text) => (ocr_text, text, Vec::new()),
+        }
+    }
+}
+
 async fn google_translate_blocks(
     client: &Client,
     config: &AppConfig,
     layout_blocks: &[OcrLayoutBlock],
     target_lang: &str,
-) -> Result<(String, Vec<TranslatedBlock>), String> {
+) -> Result<(String, RegionTranslation), String> {
     if layout_blocks.is_empty() {
-        return Ok(("自动识别".to_string(), Vec::new()));
+        return Ok(("自动识别".to_string(), RegionTranslation::Blocks(Vec::new())));
     }
     let key = config.google_api_key.trim();
     let tl = map_google_lang(target_lang);
@@ -1186,31 +1196,14 @@ async fn google_translate_blocks(
         let arr = body["data"]["translations"]
             .as_array()
             .ok_or_else(|| "Google API 未返回译文列表".to_string())?;
-        if arr.len() == layout_blocks.len() {
+        let texts = arr.iter().map(|item| item["translatedText"].as_str().unwrap_or_default());
+        if let Some(blocks) = map_translations_to_layout_blocks(texts, layout_blocks) {
             let detected = arr
                 .first()
                 .and_then(|v| v["detectedSourceLanguage"].as_str())
                 .unwrap_or("自动识别")
                 .to_string();
-            let blocks = layout_blocks
-                .iter()
-                .zip(arr.iter())
-                .map(|(lb, item)| TranslatedBlock {
-                    x: lb.x,
-                    y: lb.y,
-                    w: lb.w,
-                    h: lb.h,
-                    line_height: lb.line_height,
-                    line_count: lb.line_count,
-                    original_text: lb.text.clone(),
-                    translated_text: item["translatedText"]
-                        .as_str()
-                        .unwrap_or(&lb.text)
-                        .trim()
-                        .to_string(),
-                })
-                .collect();
-            return Ok((detected, blocks));
+            return Ok((detected, RegionTranslation::Blocks(blocks)));
         }
     }
 
@@ -1223,7 +1216,7 @@ async fn google_translate_blocks(
     let (detected, translated_joined) =
         google_translate_text(client, config, &joined, target_lang).await?;
     if let Some(mapped) = map_lines_to_layout_blocks(&translated_joined, layout_blocks) {
-        return Ok((detected, mapped));
+        return Ok((detected, RegionTranslation::Blocks(mapped)));
     }
 
     // Exact alignment fallback: translate blocks concurrently in bounded chunks.
@@ -1247,24 +1240,11 @@ async fn google_translate_blocks(
             }
         }
     }
-    let blocks = layout_blocks
-        .iter()
-        .enumerate()
-        .map(|(idx, lb)| TranslatedBlock {
-            x: lb.x,
-            y: lb.y,
-            w: lb.w,
-            h: lb.h,
-            line_height: lb.line_height,
-            line_count: lb.line_count,
-            original_text: lb.text.clone(),
-            translated_text: results[idx]
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| lb.text.clone()),
-        })
-        .collect();
-    Ok((detected, blocks))
+    let texts = results.iter().map(|text| text.as_deref().unwrap_or_default());
+    let translation = RegionTranslation::from_blocks_or_text(
+        map_translations_to_layout_blocks(texts, layout_blocks), translated_joined,
+    )?;
+    Ok((detected, translation))
 }
 
 async fn deepl_translate_blocks(
@@ -1316,28 +1296,9 @@ async fn deepl_translate_blocks(
         .and_then(|v| v["detected_source_language"].as_str())
         .unwrap_or("自动识别")
         .to_string();
-    let blocks = layout_blocks
-        .iter()
-        .enumerate()
-        .map(|(i, lb)| {
-            let tr = arr
-                .get(i)
-                .and_then(|v| v["text"].as_str())
-                .unwrap_or(&lb.text)
-                .trim()
-                .to_string();
-            TranslatedBlock {
-                x: lb.x,
-                y: lb.y,
-                w: lb.w,
-                h: lb.h,
-                line_height: lb.line_height,
-                line_count: lb.line_count,
-                original_text: lb.text.clone(),
-                translated_text: tr,
-            }
-        })
-        .collect();
+    let texts = arr.iter().map(|item| item["text"].as_str().unwrap_or_default());
+    let blocks = map_translations_to_layout_blocks(texts, layout_blocks)
+        .ok_or_else(|| "DeepL 未返回全部选区文字的译文，请重试。".to_string())?;
     Ok((detected, blocks))
 }
 
@@ -1651,9 +1612,9 @@ async fn ai_translate_layout_blocks_text(
     layout_blocks: &[OcrLayoutBlock],
     target_lang: &str,
     on_stream: Option<&StreamSink>,
-) -> Result<Vec<TranslatedBlock>, String> {
+) -> Result<RegionTranslation, String> {
     if layout_blocks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RegionTranslation::Blocks(Vec::new()));
     }
 
     if is_qwen_mt_model(&config.model) {
@@ -1672,12 +1633,10 @@ async fn ai_translate_layout_blocks_text(
                 "target_lang": map_qwen_mt_lang(target_lang)
             }
         });
-        if let Ok(resp_text) =
-            call_chat_maybe_stream_text(client, config, &mt_payload, on_stream).await
-        {
-            if let Some(mapped) = map_lines_to_layout_blocks(&resp_text, layout_blocks) {
-                return Ok(mapped);
-            }
+        let whole_text = call_chat_maybe_stream_text(client, config, &mt_payload, on_stream)
+            .await.unwrap_or_default();
+        if let Some(mapped) = map_lines_to_layout_blocks(&whole_text, layout_blocks) {
+            return Ok(RegionTranslation::Blocks(mapped));
         }
         // Fallback: translate each block via qwen-mt concurrently in small chunks.
         let mut out_texts: Vec<Option<String>> = vec![None; layout_blocks.len()];
@@ -1708,23 +1667,10 @@ async fn ai_translate_layout_blocks_text(
                 }
             }
         }
-        return Ok(layout_blocks
-            .iter()
-            .enumerate()
-            .map(|(i, lb)| TranslatedBlock {
-                x: lb.x,
-                y: lb.y,
-                w: lb.w,
-                h: lb.h,
-                line_height: lb.line_height,
-                line_count: lb.line_count,
-                original_text: lb.text.clone(),
-                translated_text: out_texts[i]
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| lb.text.clone()),
-            })
-            .collect());
+        let texts = out_texts.iter().map(|text| text.as_deref().unwrap_or_default());
+        return RegionTranslation::from_blocks_or_text(
+            map_translations_to_layout_blocks(texts, layout_blocks), whole_text,
+        );
     }
 
     let mut numbered = String::new();
@@ -1765,10 +1711,14 @@ async fn ai_translate_layout_blocks_text(
     )
     .await?;
     if let Some((_lang, blocks)) = parse_blocks_output(&content, layout_blocks) {
-        return Ok(blocks);
+        return Ok(RegionTranslation::Blocks(blocks));
     }
-    if let Some(mapped) = map_lines_to_layout_blocks(&content, layout_blocks) {
-        return Ok(mapped);
+    // A block JSON response with missing entries cannot be used as plain translated lines.
+    let plain = strip_code_fences(&content);
+    if !plain.starts_with(['{', '[']) {
+        if let Some(mapped) = map_lines_to_layout_blocks(plain, layout_blocks) {
+            return Ok(RegionTranslation::Blocks(mapped));
+        }
     }
     Err("模型返回格式无法对齐文本区域".to_string())
 }
@@ -1792,26 +1742,18 @@ pub async fn translate_image_full(
             try_local_ocr_layout_from_b64(config, raw_base64).await?;
         {
             if !layout_blocks.is_empty() {
-                let (detected_lang, blocks) = if engine == "google" {
+                let (detected_lang, translation) = if engine == "google" {
                     google_translate_blocks(client, config, &layout_blocks, target_lang).await?
                 } else {
-                    deepl_translate_blocks(client, config, &layout_blocks, target_lang).await?
+                    let (lang, blocks) = deepl_translate_blocks(client, config, &layout_blocks, target_lang).await?;
+                    (lang, RegionTranslation::Blocks(blocks))
                 };
                 let source_lang = if !ocr_lang.is_empty() && ocr_lang != "自动识别" {
                     ocr_lang
                 } else {
                     detected_lang
                 };
-                let original_text = blocks
-                    .iter()
-                    .map(|b| b.original_text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let translated_text = blocks
-                    .iter()
-                    .map(|b| b.translated_text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let (original_text, translated_text, blocks) = translation.into_parts(original_text);
                 return Ok(TranslationResult {
                     id: job_id,
                     mode: "translate".to_string(),
@@ -2000,9 +1942,7 @@ pub async fn translate_image_full(
                     }
 
                     let parsed = parse_vision_output(&content);
-                    if !parsed.translated_text.trim().is_empty()
-                        || !parsed.original_text.trim().is_empty()
-                    {
+                    if !parsed.translated_text.trim().is_empty() {
                         let fallback_blocks =
                             map_lines_to_layout_blocks(&parsed.translated_text, &layout_blocks)
                                 .unwrap_or_default();
@@ -2061,20 +2001,11 @@ pub async fn translate_image_full(
     }
 
     if !ocr_blocks.is_empty() && ocr_blocks.len() <= 45 {
-        if let Ok(blocks) =
+        if let Ok(translation) =
             ai_translate_layout_blocks_text(client, config, &ocr_blocks, target_lang, on_stream)
                 .await
         {
-            let orig_joined = blocks
-                .iter()
-                .map(|b| b.original_text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let trans_joined = blocks
-                .iter()
-                .map(|b| b.translated_text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let (orig_joined, trans_joined, blocks) = translation.into_parts(original_text);
             return Ok(TranslationResult {
                 id: job_id,
                 mode: "translate".to_string(),
@@ -2871,6 +2802,44 @@ mod tests {
         assert!(is_qwen_mt_model("Qwen-MT-Turbo"));
         assert!(is_likely_text_only_model("qwen-mt-plus"));
         assert!(!is_likely_text_only_model("qwen-vl-plus"));
+    }
+
+    #[test]
+    fn block_response_requires_a_translation_for_every_ocr_box() {
+        let layout: Vec<_> = ["Open the window", "Close the door", "Open the book", "USB"]
+            .into_iter().enumerate().map(|(i, text)| OcrLayoutBlock {
+                x: 0.0, y: i as f32 / 4.0, w: 0.8, h: 0.2, line_height: 0.2,
+                line_count: 1, text: text.to_string(),
+            }).collect();
+        let entries = json!([
+            {"id": 1, "translated_text": "打开窗户"},
+            {"id": 2, "translated_text": "关上门"},
+            {"id": 3, "translated_text": "打开书"},
+            {"id": 4, "translated_text": "USB"}
+        ]);
+        let parse = |blocks| parse_blocks_output(&json!({"blocks": blocks}).to_string(), &layout);
+        let (_, result) = parse(entries.clone()).expect("complete one-based response");
+        assert_eq!(result[3].translated_text, "USB");
+        let mut partial = entries.as_array().unwrap().clone();
+        partial.remove(1);
+        assert!(parse(json!(partial)).is_none());
+        let mut blank = entries;
+        blank[1] = json!({"id": 2, "original_text": "Close the door", "translated_text": " "});
+        assert!(parse(blank).is_none());
+    }
+
+    #[test]
+    fn missing_block_uses_available_paragraph_translation() {
+        let layout = [OcrLayoutBlock {
+            x: 0.0, y: 0.0, w: 1.0, h: 1.0, line_height: 1.0,
+            line_count: 1, text: "Open the window".to_string(),
+        }];
+        let incomplete = map_translations_to_layout_blocks(["  "].into_iter(), &layout);
+        let paragraph = RegionTranslation::from_blocks_or_text(incomplete, "打开窗户".to_string()).unwrap();
+        let (original, translated, blocks) = paragraph.into_parts("Open the window".to_string());
+        assert_eq!((original.as_str(), translated.as_str()), ("Open the window", "打开窗户"));
+        assert!(blocks.is_empty());
+        assert!(RegionTranslation::from_blocks_or_text(None, String::new()).is_err());
     }
 
     #[test]

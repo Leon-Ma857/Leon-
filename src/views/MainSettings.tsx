@@ -85,8 +85,8 @@ const DEMO_HISTORY_ITEMS: TranslationResult[] = [
     engine: "ai",
     sourceLang: "EN",
     targetLang: "简体中文",
-    originalText: "Hold Tab while selecting to replace only text blocks in place without darkening the screen.",
-    translatedText: "零遮罩透视截图与原位回填：选区外部 100% 透明保持工作上下文，按住 Tab 仅替换识别到的文字块。",
+    originalText: "After selecting an area, press Tab to translate its text in place. Press Tab again to see the original.",
+    translatedText: "框选后按 Tab 查看原位译文，再按一次查看原文。",
     elapsedMs: 310,
     model: "gpt-4o-mini",
     imageDataUrl: "",
@@ -974,7 +974,7 @@ export function MainSettings() {
 
                 <ShortcutRow
                   label="截图快捷键"
-                  desc="唤起无遮罩框选截图，按住 Tab 原位译文"
+                  desc="框选截图后，按 Tab 切换原文和译文"
                   value={config.shortcut}
                   savedValue={shortcutStatus?.shortcut}
                   recording={recordingTarget === "capture"}
